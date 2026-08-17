@@ -137,6 +137,27 @@ class TestDepth1CompletionLoop:
                 assert "subcall_fn" in env_kwargs
                 assert env_kwargs["subcall_fn"] is not None
 
+    def test_compaction_passed_to_ipython_environment(self):
+        """IPython must receive the compaction flag just like local/docker."""
+        with patch.object(rlm_module, "get_client") as mock_get_client:
+            mock_get_client.return_value = create_mock_lm([final("done")])
+            rlm = RLM(
+                backend="openai",
+                backend_kwargs={"model_name": "test-model"},
+                environment="ipython",
+                compaction=True,
+            )
+
+            with patch.object(rlm_module, "get_environment") as mock_get_env:
+                mock_get_env.side_effect = lambda env_type, kwargs: (_ for _ in ()).throw(
+                    RuntimeError("captured")
+                )
+                with pytest.raises(RuntimeError, match="captured"):
+                    rlm.completion("test")
+
+                env_kwargs = mock_get_env.call_args[0][1]
+                assert env_kwargs["compaction"] is True
+
 
 class TestDepth1LimitChecks:
     """Verify limit checks work correctly in the refactored helpers."""

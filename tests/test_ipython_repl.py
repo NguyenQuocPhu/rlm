@@ -421,6 +421,50 @@ def test_history_is_deep_copied(kernel_mode: str):
     assert "mutated" not in r.stdout
 
 
+# -----------------------------------------------------------------------------
+# Compaction history
+# -----------------------------------------------------------------------------
+
+
+@BOTH_MODES
+def test_compaction_seeds_empty_history(kernel_mode: str):
+    with IPythonREPL(kernel_mode=kernel_mode, compaction=True) as repl:
+        r = repl.execute_code("print(type(history).__name__, len(history))")
+    assert "list 0" in r.stdout
+
+
+@BOTH_MODES
+def test_append_compaction_entry_is_visible_and_deep_copied(kernel_mode: str):
+    entry = [{"role": "assistant", "content": "original"}]
+    with IPythonREPL(kernel_mode=kernel_mode, compaction=True) as repl:
+        repl.append_compaction_entry(entry)
+        entry[0]["content"] = "mutated"
+        repl.append_compaction_entry({"type": "summary", "content": "short"})
+        r = repl.execute_code("print(len(history), history[0][0]['content'], history[1]['type'])")
+    assert "2 original summary" in r.stdout
+    assert "mutated" not in r.stdout
+
+
+@BOTH_MODES
+def test_compaction_history_recovers_after_model_overwrite(kernel_mode: str):
+    with IPythonREPL(kernel_mode=kernel_mode, compaction=True) as repl:
+        repl.append_compaction_entry({"type": "summary", "content": "first"})
+        repl.execute_code("history.clear(); history.append({'type': 'summary', 'content': 'bad'})")
+        repl.execute_code("history = 'corrupted'")
+        repl.append_compaction_entry({"type": "summary", "content": "second"})
+        r = repl.execute_code("print(len(history), history[0]['content'], history[1]['content'])")
+    assert "2 first second" in r.stdout
+
+
+@BOTH_MODES
+def test_versioned_history_does_not_replace_compaction_history(kernel_mode: str):
+    with IPythonREPL(kernel_mode=kernel_mode, persistent=True, compaction=True) as repl:
+        repl.append_compaction_entry({"type": "summary", "content": "compact"})
+        repl.add_history([{"role": "user", "content": "full"}])
+        r = repl.execute_code("print(history[0]['content'], history_0[0]['content'])")
+    assert "compact full" in r.stdout
+
+
 @BOTH_MODES
 def test_update_handler_address(kernel_mode: str):
     with IPythonREPL(

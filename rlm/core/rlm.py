@@ -282,7 +282,7 @@ class RLM:
                 env_kwargs["custom_tools"] = self.custom_tools
             if self.custom_sub_tools is not None:
                 env_kwargs["custom_sub_tools"] = self.custom_sub_tools
-            if self.compaction and self.environment_type in ("local", "docker"):
+            if self.compaction and self.environment_type in ("local", "ipython", "docker"):
                 env_kwargs["compaction"] = True
             env_kwargs["max_concurrent_subcalls"] = self.max_concurrent_subcalls
             environment: BaseEnv = get_environment(self.environment_type, env_kwargs)
@@ -437,7 +437,18 @@ class RLM:
                         self.verbose.print_final_answer(final_answer)
                         self.verbose.print_summary(i + 1, time_end - time_start, usage.to_dict())
 
-                        # Store message history in persistent environment
+                        # Persist the terminal iteration too. Previously the early return
+                        # stored only the history accumulated *before* this iteration, so a
+                        # later turn could inspect every intermediate step but not the final
+                        # report that it needed to review or continue from.
+                        final_messages = format_iteration(iteration)
+                        message_history.extend(final_messages)
+                        if self.compaction and hasattr(
+                            environment, "append_compaction_entry"
+                        ):
+                            environment.append_compaction_entry(final_messages)
+
+                        # Store the now-complete message history in the persistent environment.
                         if self.persistent and isinstance(environment, SupportsPersistence):
                             environment.add_history(message_history)
 

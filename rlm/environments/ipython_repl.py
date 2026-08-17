@@ -515,6 +515,9 @@ class IPythonREPL(NonIsolatedEnv):
             disables the timeout, which matches in-process behavior where
             subcalls block indefinitely.
         max_concurrent_subcalls: Cap on concurrent ``rlm_query_batched`` calls.
+        compaction: If True, expose the running compacted root trajectory as
+            ``history`` while preserving full per-turn histories as
+            ``history_N``.
     """
 
     def __init__(
@@ -532,6 +535,7 @@ class IPythonREPL(NonIsolatedEnv):
         startup_timeout: float = 60.0,
         subcall_timeout: float | None = None,
         max_concurrent_subcalls: int = 4,
+        compaction: bool = False,
         **kwargs,
     ):
         if kernel_mode not in ("in_process", "subprocess"):
@@ -566,6 +570,7 @@ class IPythonREPL(NonIsolatedEnv):
         self.cell_timeout = cell_timeout if cell_timeout and cell_timeout > 0 else None
         self.startup_timeout = startup_timeout
         self.subcall_timeout = subcall_timeout
+        self.compaction = compaction
 
         self.custom_tools = custom_tools or {}
         self.custom_sub_tools = (
@@ -607,6 +612,10 @@ class IPythonREPL(NonIsolatedEnv):
         self._subcall_threads_lock = threading.Lock()
         self._context_count: int = 0
         self._history_count: int = 0
+        # Host-side canonical trajectory used by RLM context compaction.
+        # The kernel receives a copy/reference as ``history``; keeping the
+        # canonical value here prevents model code from corrupting it.
+        self._compaction_history: list[Any] = []
 
         # Subprocess mode doesn't serialize the kernel's full user_ns back to
         # the parent on every execute. We keep a parent-side shadow of the
@@ -634,6 +643,9 @@ class IPythonREPL(NonIsolatedEnv):
         # dependent and would leave kernels orphaned on crash.
         try:
             self.setup()
+
+            if self.compaction:
+                self._inject_compaction_history()
 
             if context_payload is not None:
                 self.load_context(context_payload)
@@ -1035,7 +1047,12 @@ class IPythonREPL(NonIsolatedEnv):
         message_history: list[dict[str, Any]],
         history_index: int | None = None,
     ) -> int:
-        """Store a message history as ``history_N`` (and ``history`` for index 0)."""
+        """Store a message history as ``history_N``.
+
+        Outside compaction mode, ``history`` aliases ``history_0``. In
+        compaction mode, ``history`` is reserved for the running compacted
+        trajectory, matching LocalREPL and DockerREPL.
+        """
         # See ``add_context`` for the rationale on holding ``self._lock``.
         with self._lock:
             if history_index is None:
@@ -1047,7 +1064,7 @@ class IPythonREPL(NonIsolatedEnv):
             if self.kernel_mode == "in_process":
                 assert self._shell is not None
                 self._shell.user_ns[var_name] = payload
-                if history_index == 0:
+                if history_index == 0 and not self.compaction:
                     self._shell.user_ns["history"] = payload
             else:
                 # Subprocess: round-trip via a temp JSON file (histories are
@@ -1061,13 +1078,13 @@ class IPythonREPL(NonIsolatedEnv):
                     f"with open(r'{history_path}', 'r') as _rlm_f:\n"
                     f"    {var_name} = _rlm_json.load(_rlm_f)"
                 )
-                if history_index == 0:
+                if history_index == 0 and not self.compaction:
                     code += f"\nhistory = {var_name}"
                 result = self.execute_code(code)
                 if result.stderr:
                     raise RuntimeError(f"Failed to load history: {result.stderr}")
                 self._subprocess_shadow[var_name] = payload
-                if history_index == 0:
+                if history_index == 0 and not self.compaction:
                     self._subprocess_shadow["history"] = payload
 
             self._history_count = max(self._history_count, history_index + 1)
@@ -1075,6 +1092,44 @@ class IPythonREPL(NonIsolatedEnv):
 
     def get_history_count(self) -> int:
         return self._history_count
+
+    # ------------------------------------------------------------------ #
+    # Compaction - running, auto-summarized trajectory exposed as `history`
+    # ------------------------------------------------------------------ #
+
+    def _inject_compaction_history(self) -> None:
+        """Refresh the kernel's ``history`` from the host-side journal."""
+        payload = copy.deepcopy(self._compaction_history)
+
+        if self.kernel_mode == "in_process":
+            assert self._shell is not None
+            self._shell.user_ns["history"] = payload
+            return
+
+        history_path = os.path.join(self.temp_dir, "_compaction_history.json")
+        with open(history_path, "w") as f:
+            json.dump(payload, f)
+        code = (
+            "import json as _rlm_json\n"
+            f"with open(r'{history_path}', 'r') as _rlm_f:\n"
+            "    history = _rlm_json.load(_rlm_f)"
+        )
+        result = self._execute_in_kernel(code, drain_broker=False)
+        if result.stderr:
+            raise RuntimeError(f"Failed to inject compaction history: {result.stderr}")
+        self._subprocess_shadow["history"] = payload
+
+    def append_compaction_entry(self, entry: list[dict[str, Any]] | dict[str, Any]) -> None:
+        """Append a trajectory segment or summary to compaction ``history``.
+
+        The host owns the canonical journal and refreshes the kernel alias so
+        model code cannot permanently overwrite accumulated compaction state.
+        """
+        if not self.compaction:
+            return
+        with self._lock:
+            self._compaction_history.append(copy.deepcopy(entry))
+            self._inject_compaction_history()
 
     def update_handler_address(self, address: tuple[str, int]) -> None:
         self.lm_handler_address = address
@@ -1401,7 +1456,9 @@ class IPythonREPL(NonIsolatedEnv):
             ns["answer"] = replacement
         if "context_0" in ns:
             ns["context"] = ns["context_0"]
-        if "history_0" in ns:
+        if self.compaction:
+            ns["history"] = copy.deepcopy(self._compaction_history)
+        elif "history_0" in ns:
             ns["history"] = ns["history_0"]
         # Re-inject custom tools if overwritten
         for name, entry in self.custom_tools.items():

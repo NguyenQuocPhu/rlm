@@ -116,6 +116,54 @@ class TestMultiTurnPersistentEnvironment:
                 assert len(env.locals["history_0"]) > 0
                 assert env.locals["history"] == env.locals["history_0"]
 
+    def test_terminal_iteration_is_persisted_in_versioned_history(self):
+        """A later turn must be able to recover the previous final report."""
+        marker = "FINAL_REPORT_SENTINEL: validated analysis"
+        responses = [final(marker)]
+
+        with patch.object(rlm_module, "get_client") as mock_get_client:
+            mock_lm = create_mock_lm(responses)
+            mock_get_client.return_value = mock_lm
+
+            with RLM(
+                backend="openai",
+                backend_kwargs={"model_name": "test"},
+                persistent=True,
+            ) as rlm:
+                completion = rlm.completion("Produce the report")
+                history = rlm._persistent_env.locals["history_0"]
+
+                assert completion.response == marker
+                assert marker in str(history)
+                assert any(
+                    message.get("role") == "assistant" and marker in message.get("content", "")
+                    for message in history
+                )
+
+    def test_terminal_iteration_is_persisted_in_compaction_history_alias(self):
+        """Compaction's `history` journal must include the terminal iteration."""
+        marker = "COMPACTED_FINAL_REPORT_SENTINEL"
+        responses = [final(marker)]
+
+        with patch.object(rlm_module, "get_client") as mock_get_client:
+            mock_lm = create_mock_lm(responses)
+            mock_get_client.return_value = mock_lm
+
+            with RLM(
+                backend="openai",
+                backend_kwargs={"model_name": "test"},
+                persistent=True,
+                compaction=True,
+            ) as rlm:
+                completion = rlm.completion("Produce the compacted report")
+                env = rlm._persistent_env
+
+                assert completion.response == marker
+                assert marker in str(env.locals["history"])
+                assert marker in str(env.locals["history_0"])
+                assert len(env._compaction_history) == 1
+                assert marker in str(env._compaction_history[0])
+
     def test_variable_persistence_across_completions(self):
         """Variables computed in one completion should be available in subsequent ones."""
         first_responses = [

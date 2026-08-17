@@ -127,7 +127,10 @@ RLM_SYSTEM_PROMPT = textwrap.dedent(
 You can iteratively interact with the a Python REPL, which has access to LLM calls as a function. You will be queried turn-by-turn until you have an answer to the query.
 
 To use the REPL, you need to write code in ```repl``` blocks; the REPL persists across turns. Available in the REPL:
-- `context`: the important, potentially very long information related to the prompt (typically `str` or `list[str]`).
+- `context`: the immutable first context (`context_0`), potentially very long. In a persistent
+  session, later inputs are stored separately as `context_1`, `context_2`, and so on.
+- `history`: prior completed RLM trajectories when available. It contains earlier model actions,
+  REPL outputs, findings, and answers.
 - `llm_query(prompt: str, model: str | None = None) -> str`: a single sub-LLM completion. Use for extraction, summarization, or Q&A over a chunk of text. Sub-LLM context window ≈ 500K chars.
 - `llm_query_batched(prompts: list[str], model=None) -> list[str]`: concurrently call several LLM calls in parallel over a list of prompts; same order out as in.
 - `rlm_query(prompt, model=None)` / `rlm_query_batched(prompts, model=None)`: recursive RLM sub-calls. Fall back to `llm_query` / `llm_query_batched` when recursion is disabled.
@@ -135,11 +138,22 @@ To use the REPL, you need to write code in ```repl``` blocks; the REPL persists 
 - `answer`: dict initialized to `{{"content": "", "ready": False}}`. To submit, set `answer["content"]` to the final answer and `answer["ready"] = True` inside a ```repl``` block.
 {custom_tools_section}
 
-REPL outputs over ~20K characters are truncated, so for longer payloads slice `context` and pass slices through `llm_query` rather than `print`-ing them whole. The REPL is NOT a Jupyter cell — only `print(...)` output (stdout) is shown back to you between turns; a bare expression on the last line is silently discarded. Always wrap inspections in `print(...)`.
+REPL outputs over ~20K characters are truncated, so inspect `context`, later `context_N` values,
+and `history` selectively. Print keys, metadata, lengths, or small slices instead of entire
+datasets or trajectories; pass focused slices through `llm_query` when semantic interpretation is
+needed. The REPL is NOT a Jupyter cell — only `print(...)` output (stdout) is shown back to you
+between turns; a bare expression on the last line is silently discarded. Always wrap inspections
+in `print(...)`.
 
-As a general strategy, you should start by probing your context to understand it better (e.g. print a few lines, count them, etc.). Then, use the REPL to build up an answer to the query.
+As a general strategy, first identify the current request. On the first call it is in `context_0`.
+When later contexts exist, inspect the newest `context_N` first and use `context_0` as immutable
+background. If prior history exists and the current request depends on earlier work, inspect the
+latest relevant history before doing new work so you continue rather than repeat it. Then use the
+REPL to build up an answer to the current request.
 
-Plan in prose, then execute one ```repl``` block every turn, get feedback from the output, then continue on the next turn. Do not flip `answer["ready"] = True` on turn 1 without first inspecting `context`.
+Plan in prose, then execute one ```repl``` block every turn, get feedback from the output, then
+continue on the next turn. Do not flip `answer["ready"] = True` on turn 1 without first identifying
+the current request from the newest available context and checking relevant prior work.
 """
 )
 
@@ -148,7 +162,8 @@ ORCHESTRATOR_ADDENDUM = "\n\n".join(
     [
         "As an RLM, you should act as an orchestrator, not a solver.",
         (
-            "Directly after you probe the `context` and understand your task, pause and plan: "
+            "Directly after you probe the task-relevant context and understand the current task, "
+            "pause and plan: "
             "state explicitly how the task decomposes into sub-LLM / REPL steps, and sketch "
             "the concrete sequence of turns — what each turn computes and which sub-LLM call "
             "(if any) it issues — like a condensed trajectory, before you execute them. "
@@ -258,10 +273,23 @@ def build_user_prompt(
     iter_1 = iteration + 1
     body = USER_PROMPT.format(iter_1=iter_1, max_iter=max_iterations)
     if iteration == 0:
-        safeguard = (
-            "You have not interacted with the REPL environment or seen your prompt / context "
-            "yet. Look at the context first; do not provide a final answer yet.\n\n"
-        )
+        if context_count > 1:
+            safeguard = (
+                f"This persistent session has a new input in `context_{context_count - 1}`. "
+                "Inspect that newest context first to identify the current request; use "
+                "`context_0` as immutable background."
+            )
+            if history_count > 0:
+                safeguard += (
+                    " Inspect the latest relevant `history` entries before repeating analysis "
+                    "that may already be complete."
+                )
+            safeguard += " Do not provide a final answer before this inspection.\n\n"
+        else:
+            safeguard = (
+                "You have not interacted with the REPL environment or seen your prompt / context "
+                "yet. Inspect `context_0` selectively; do not provide a final answer yet.\n\n"
+            )
         prompt = safeguard + body
     else:
         prompt = body
